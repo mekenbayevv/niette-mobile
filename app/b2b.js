@@ -134,7 +134,29 @@
     (clients || []).forEach(c => { if (!(c.id in by)) by[c.id] = c; });   // clients.find — первая строка
     return by;
   }
-  function debtors(clients, ships, pays, today) {
+  // ⚑ 08.12.2026: оплата за товар под реализацию — это продажа с реализации.
+  // Старый код не брал реализацию в «отгружено», но брал оплату за неё в
+  // «оплачено»: у точек, которые платят за проданное с реализации, долг по
+  // обычным поставкам гасился чужими деньгами, а у кого обычных поставок
+  // мало — уходил в минус (08.12: 12 партнёров, −818 тыс. ₸, их не было
+  // видно — в список идут только долг > 0). Теперь оплаченная по позициям
+  // реализация прибавляется к «отгружено» той же суммой: в долг не идёт,
+  // оплаты по обычным поставкам не съедает. Клиент — по оплате, как у paid.
+  // Та же поправка — в v_b2b_balance (sql/28, consign_sold).
+  function consignPaid(ships, pays, payItems) {
+    const consign = new Set(), payCid = {}, payDay = {}, byCid = {}, list = [];
+    (ships || []).forEach(s => { if (!s.deleted_at && s0(s.status).trim() === 'Реализация') consign.add(s0(s.id)); });
+    (pays || []).forEach(p => { if (!p.deleted_at) { payCid[s0(p.id)] = s0(p.client_id); payDay[s0(p.id)] = p.pay_day || ''; } });
+    (payItems || []).forEach(i => {
+      const pid = s0(i.payment_id), cid = payCid[pid];
+      if (i.deleted_at || !cid || !consign.has(s0(i.shipment_id))) return;
+      byCid[cid] = (byCid[cid] || 0) + n(i.sum);
+      list.push({ cid, day: payDay[pid], sum: n(i.sum) });
+    });
+    return { byCid, list };
+  }
+
+  function debtors(clients, ships, pays, today, consignSold) {
     const by = {};
     const bucket = cid => (by[cid] = by[cid] || { shipped: 0, paid: 0, lastShip: '', lastPay: '' });
     (ships || []).forEach(s => {
@@ -153,6 +175,7 @@
       b.paid += n(p.amount);
       b.lastPay = later(b.lastPay, p.pay_day || '');
     });
+    Object.keys(consignSold || {}).forEach(cid => { bucket(cid).shipped += consignSold[cid]; });
     const byId = firstById(clients);
     return Object.keys(by).map(cid => {
       const f = by[cid], c = byId[cid] || {};
@@ -170,7 +193,7 @@
   // Та же «затихлость», что выше, но фронтовая: без поставок с датой счёт не
   // затихает (серверная версия смотрела бы на оплаты). Обе — как в старом:
   // KPI брал серверную, таблица и «Горит сегодня» — эту.
-  function agingMap(ships, pays, today) {
+  function agingMap(ships, pays, today, consignSold) {
     const acc = {};
     const get = cid => (acc[cid] = acc[cid] || { debt: 0, lastShip: '', lastPay: '' });
     (ships || []).forEach(s => {
@@ -188,6 +211,7 @@
       a.debt -= n(p.amount);
       a.lastPay = later(a.lastPay, p.pay_day || '');
     });
+    Object.keys(consignSold || {}).forEach(cid => { get(cid).debt += consignSold[cid]; });
     const out = {};
     Object.keys(acc).forEach(cid => {
       const a = acc[cid];
@@ -330,7 +354,8 @@
   function prepare(d, today) {
     const clients = d.clients || [], ships = d.shipments || [], pays = d.payments || [], visits = d.visits || [];
     const vm = visitMaps(visits);
-    const debtList = debtors(clients, ships, pays, today);
+    const cp = consignPaid(ships, pays, d.payItems || []);
+    const debtList = debtors(clients, ships, pays, today, cp.byCid);
     const debtMap = {};
     debtList.forEach(x => { debtMap[x.cid] = x; });
     const touchMap = lastTouchMap(visits, ships, pays);
@@ -338,7 +363,7 @@
       today, clients, ships, pays, visits,
       items: d.items || [], payItems: d.payItems || [], branches: d.branches || [], docs: d.docs || [], rounds: d.rounds || [],
       byId: firstById(clients), visitMap: vm.visitMap, outcomeMap: vm.outcomeMap, debtList, debtMap,
-      touchMap, ageMap: agingMap(ships, pays, today),
+      touchMap, ageMap: agingMap(ships, pays, today, cp.byCid), consignPaid: cp.list,
       nextContact: nextContactMap(visits, touchMap), lastPayDay: lastPayDateMap(pays), money: moneyMaps(ships, pays, today)
     };
   }
@@ -402,10 +427,11 @@
       if (a.amt > 0) shipCount++;
       if (cid && !closed.has(cid)) active.add(cid);
     });
-    let paid = 0;
+    let paid = 0, consignPaidPer = 0;
     pays.forEach(p => { if (inPer(p.pay_day || '', per)) paid += n(p.amount); });
+    (m.consignPaid || []).forEach(x => { if (inScope(x.cid) && inPer(x.day || '', per)) consignPaidPer += x.sum; });
     const ds = Object.keys(m.debtMap).map(k => m.debtMap[k]).filter(d => inScope(d.cid));
-    const billable = shipped - consign;
+    const billable = shipped - consign + consignPaidPer;   // ⚑ проданное с реализации тоже «должны»
     const prev = prevPeriod(per);
     let prevSum = null;
     if (prev) { prevSum = 0; ships.forEach(s => { if (inPer(s.ship_day || '', prev)) prevSum += shipAmt(s).amt; }); }
@@ -1129,6 +1155,7 @@
       '<li><b>Ждём оплату</b> — ближайший срок неоплаченной поставки; «~» — срок не указан, взят месяц от поставки.</li>' +
       '<li>⚑ Звонок и заезд больше не считаются результатом переговоров в фильтре «Результат» — в старом табе считались из-за ошибки в разборе эмодзи.</li>' +
       '<li>⚑ Карточка партнёра считает «Поставлено» и «Остаток» так же, как таблица: с возвратами и реализацией. В старой карточке возврат прибавлялся к поставленному, и её цифры расходились с таблицей.</li>' +
+      '<li>⚑ Оплата за товар под реализацию (по позициям поставки со статусом «Реализация») считается проданным с реализации: в долг не идёт и оплаты по обычным поставкам не гасит. В старом табе такая оплата уменьшала долг за обычные поставки, а у части точек уводила его в минус.</li>' +
       '<li>⚑ Визиты и документы в карточке — новые сверху. В старой «последние визиты» были пятью первыми строками листа, то есть самыми старыми.</li>' +
       '<li>Что старый таб считал нулём («8 900» текстом, «1,5» с запятой), здесь тоже ноль — чтобы цифры сошлись. Список таких ячеек: <code>select * from v_b2b_issues</code>.</li>' +
     '</ul>';
@@ -1137,7 +1164,7 @@
   root.NietteB2b = {
     TYPES, RESULTS, SORTS, OUTCOME_RE,
     addMonth, addDays, dayDiff, dueDate, nextBySchedule, prevPeriod, periodLabel,
-    debtors, agingMap, nextContactMap, lastTouchMap, lastPayDateMap, visitMaps, moneyMaps, prepare,
+    consignPaid, debtors, agingMap, nextContactMap, lastTouchMap, lastPayDateMap, visitMaps, moneyMaps, prepare,
     ovClients, ovInScope, kpis, urgent, forecast, overdueShipments, partnerRows, partnerCells,
     parseItemsText, allocate, cardProducts, cardModel, driveThumb, storageFiles, isStorageFile,
     renderFilters, renderKpis, renderUrgent, renderOverdue, renderForecast, renderPartnerToolbar, renderPartners,
