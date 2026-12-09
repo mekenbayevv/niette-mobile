@@ -90,6 +90,30 @@
   // ── Пустые формы ─────────────────────────────────────────────────────────
   const emptyItem = () => ({ product: '', unit: 'шт', qty: '', price: '' });
 
+  // «Повторить поставку» (08.12.2026): новая поставка, заполненная как rec —
+  // филиал, оплата, позиции с ценами; дата — сегодня. Не копируются: срок
+  // «к дате» (он про ту поставку), № накладной, комментарий, файлы, довесок
+  // (база посчитает по правилу на сегодня). «Оплачено»/«Частично» — это
+  // про деньги той поставки: новая — «Отгружено». Реализация — «Под
+  // реализацию»: форма другого сочетания (график + реализация) не знает.
+  function copyShipment(out, rec, items) {
+    const f = out.f, st = s0(rec.status).trim(), pt = s0(rec.pay_type), sch = s0(rec.pay_schedule);
+    f.branch_id = s0(rec.branch_id);
+    if (st === 'Реализация' || pt === 'consignment') f.pay_type = 'consignment';
+    else if (pt === 'monthly' || pt === 'weekly') f.pay_type = pt;
+    else f.pay_type = 'once';
+    const mm = /^monthly:(\d{1,2})$/.exec(sch), ww = /^weekly:(\d)$/.exec(sch);
+    if (mm) f.month_day = mm[1];
+    if (ww) f.weekday = ww[1];
+    f.status = 'Отгружено';
+    const its = (items || []).filter(i => !i.bundle && !i.deleted_at && t0(i.product))
+      .map(i => ({ product: s0(i.product), unit: s0(i.unit) || 'шт', qty: numStr(i.qty), price: numStr(i.price) }));
+    if (its.length) out.items = its;
+    out.copyOf = s0(rec.id);
+    out.copyLegacy = !its.length;        // старая поставка без позиций — товары вводить руками
+    return out;
+  }
+
   // kind: client | visit | shipment | payment | round | branch | edit | row | delclient
   // ctx: { cid, rec (запись для правки), rowKind, shipId (оплата за поставку),
   //        items (позиции поставки для правки, с paid), bundleQty }
@@ -100,8 +124,12 @@
       contact: '', phone: '', priority: 'Средний', comment: '', counterparty: '', allow_duplicate: false } });
     if (kind === 'visit') return Object.assign(base, { f: { day: today, result: '', potential: '', next_day: '', contact: '',
       phone: '', comment: '', allow_duplicate: false }, newClient: false, nc: { name: '', type: 'Аптека', city: '', address: '' }, files: [] });
-    if (kind === 'shipment') return Object.assign(base, { f: { branch_id: '', ship_day: today, pay_type: 'once', due_day: '',
-      month_day: '15', weekday: '1', status: 'Отгружено', invoice_no: '', comment: '', bundle_qty: '' }, items: [emptyItem()], files: [] });
+    if (kind === 'shipment') {
+      const out = Object.assign(base, { f: { branch_id: '', ship_day: today, pay_type: 'once', due_day: '',
+        month_day: '15', weekday: '1', status: 'Отгружено', invoice_no: '', comment: '', bundle_qty: '' }, items: [emptyItem()], files: [] });
+      if (c.copyOf) copyShipment(out, c.copyOf, c.items);
+      return out;
+    }
     if (kind === 'payment') return Object.assign(base, { f: { day: today, received: '', advance: '', method: METHODS[0],
       receipt_no: '', receiver: '', comment: '', shipment_id: s0(c.shipId) }, qty: {}, unpaid: null, unpaidFor: '' });
     if (kind === 'round') return Object.assign(base, { f: { day: today, comment: '' }, items: [emptyItem()] });
@@ -453,7 +481,8 @@
   const ROW_TITLES = { shipment: 'Изменить поставку', payment: 'Изменить оплату', visit: 'Изменить визит', branch: 'Изменить филиал' };
   const SAVE = { client: 'Добавить партнёра', visit: 'Записать визит', shipment: 'Оформить поставку', payment: 'Записать оплату',
                  round: 'Записать обход', branch: 'Добавить филиал', edit: 'Сохранить', row: 'Сохранить', delclient: 'Удалить безвозвратно' };
-  const formTitle = form => (form.kind === 'row' ? ROW_TITLES[form.rowKind] + ' ' + form.id : TITLES[form.kind]);
+  const formTitle = form => (form.kind === 'row' ? ROW_TITLES[form.rowKind] + ' ' + form.id
+    : form.copyOf ? 'Поставка — повтор ' + form.copyOf : TITLES[form.kind]);
 
   // m — модель экрана (b2b.js prepare), opts: { today, perm, nomen, cm (карточка партнёра, если форма в ней) }
   function renderForm(form, m, opts) {
@@ -508,6 +537,9 @@
     } else if (form.kind === 'shipment') {
       const branches = ((m && m.branches) || []).filter(b => s0(b.client_id) === s0(form.cid));
       H.push(who);
+      if (form.copyOf) H.push('<p class="st-explain wide">Заполнено как ' + esc(form.copyOf) + ': дата — сегодня, проверьте количество и цены. ' +
+        (form.copyLegacy ? 'В той поставке позиций нет (старая запись из листа) — товары введите руками.'
+                         : 'Довесок, срок оплаты к дате, № накладной и файлы не копируются.') + '</p>');
       if (branches.length) H.push(field('bfBranch', 'Филиал', select('bfBranch', [['', '— сам партнёр —']].concat(branches.map(b =>
         [b.id, (b.name || b.address || b.id) + (b.address && b.name ? ' · ' + b.address : '')])), f.branch_id), true));
       H.push(field('bfShipDay', 'Дата поставки', input('bfShipDay', f.ship_day, 'type="date" max="' + today + '"')),
@@ -753,7 +785,7 @@
 
   root.NietteB2bForms = {
     TYPES, STAGES, PRIOS, RESULTS, METHODS, STATUSES, PAY_TYPES, WEEKDAYS, PRICES, ROW_FIELDS, MAX_FILES, MAX_FILE_MB, EXT_OK, MIME,
-    perm, products, priceOf, newForm, emptyItem, formTitle, dupKey, rowProblem,
+    perm, products, priceOf, newForm, copyShipment, emptyItem, formTitle, dupKey, rowProblem,
     clientPayload, visitPayload, shipmentPayload, paymentPayload, roundPayload, branchPayload, clientChanges, rowPatch, schedule,
     shipEditPayload, shipItemsChanged, shipEditProblem, itemsKey, unpaidShips, visibleUnpaid,
     sortUnpaid, shipmentTotal, fifo, paymentTotals, paySumText, bundleAuto, bundleView, bundleInfo,

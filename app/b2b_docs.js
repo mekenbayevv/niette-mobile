@@ -257,6 +257,8 @@
     const form = { kind: 'doc', docKind: docKind === 'waybill' ? 'waybill' : 'invoice', cid: s0(c.cid), msg: null, busy: false,
              f: { day: '', comment: '', flat: false, flat_amount: '', flat_name: '' },
              items: [emptyLine()], ships: [], lines: null, linesErr: null, next: null, dirty: false, today: today || '' };
+    // «+ счёт» у поставки (08.12.2026): эта поставка уже отмечена, строки — из неё.
+    if (!e && s0(c.shipId)) form.ships = [s0(c.shipId)];
     if (e) {
       Object.assign(form, { editId: s0(e.id), editNumber: s0(e.number), editDay: s0(e.day).slice(0, 10), dirty: true,
                             ships: (e.shipment_ids || []).map(s0), snap: null, snapErr: null });
@@ -425,6 +427,18 @@
     const links = docs.map(d => docLink(d, (d.kind === 'invoice' ? 'счёт ' : '') + (d.number || d.id)));
     if (w && t0(s.status) !== 'Возврат' && (!from || s0(s.ship_day) >= from) && !docs.some(d => d.kind === 'waybill')) {
       links.push('<button type="button" class="ghost small b2b-doc-ship" data-action="b2b-doc-ship" data-id="' + esc(s.id) + '">+ накладная</button>');
+    }
+    // Счёт на эту поставку — форма счёта, поставка уже отмечена. Только пока
+    // по ней есть что требовать: в списке поставок счёта других и не будет.
+    const a = (cm.alloc && cm.alloc.byId && cm.alloc.byId[s0(s.id)]) || null;
+    const left = a ? a.sum - a.paid : (Number(s.amount) || 0);
+    if (w && t0(s.status) !== 'Возврат' && left > 0.5) {
+      links.push('<button type="button" class="ghost small b2b-doc-ship" data-action="b2b-f-open" data-kind="doc" data-doc="invoice" data-ship="' +
+                 esc(s.id) + '">+ счёт</button>');
+    }
+    if (w && t0(s.status) !== 'Возврат') {
+      links.push('<button type="button" class="ghost small b2b-doc-ship" data-action="b2b-f-open" data-kind="shipment" data-copy="' +
+                 esc(s.id) + '">повторить</button>');
     }
     return links.length ? '<div class="where b2b-ship-docs">' + links.join(' ') + '</div>' : '';
   }

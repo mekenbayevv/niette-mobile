@@ -2113,7 +2113,11 @@
       form = F.newForm('edit', { cid, rec: m.byId[cid] }, today);
     } else if (kind === 'doc') {
       if (!cid) return;
-      form = root.NietteB2bDocs.newDocForm(el.getAttribute('data-doc'), { cid }, today);
+      form = root.NietteB2bDocs.newDocForm(el.getAttribute('data-doc'), { cid, shipId: el.getAttribute('data-ship') || '' }, today);
+    } else if (kind === 'shipment' && el.getAttribute('data-copy')) {
+      const rec = b2bFindRec(app, 'shipment', el.getAttribute('data-copy'));
+      if (!rec || !cid) return;
+      form = F.newForm('shipment', { cid, copyOf: rec, items: b2bShipItemsCtx(app, rec).items }, today);
     } else if (kind === 'docset') {
       form = root.NietteB2bDocs.newSettingsForm(null, null);
     } else {
