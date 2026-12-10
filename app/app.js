@@ -2868,6 +2868,64 @@
   function renderPeriodScreen(app) { const s = periodScreen(app); return s ? s.render() : undefined; }
   function rerenderPeriodScreen(app, keep) { const s = periodScreen(app); return s ? s.rerender(keep) : undefined; }
 
+  // ── Период одним полем (10.12.2026) ──────────────────────────────────────
+  // Кнопка «📅 01.12 – 10.12.2026» открывает окошко: календарь на два месяца
+  // (на телефоне — один) и поля «Дата с / по» для ввода с клавиатуры. Первый
+  // щелчок по дню — начало, второй — конец, и период сразу применяется.
+  // Разметка и расчёты — в overview.js (renderRangeCal, rangeClick).
+  function rpEls(app) {
+    const r = app.root;
+    return { pop: r.querySelector('#ovRangePop'), btn: r.querySelector('#ovRangeBtn'), cal: r.querySelector('#ovRangeCal'),
+             text: r.querySelector('#ovRangeText'), from: r.querySelector('#ovFrom'), to: r.querySelector('#ovTo') };
+  }
+  const rpIsOpen = app => { const e = rpEls(app); return !!(e.pop && !e.pop.hidden); };
+  function rpDraw(app) {
+    const O = root.NietteOverview, e = rpEls(app), st = app.rp;
+    if (!e.cal || !st) return;
+    e.cal.innerHTML = O.renderRangeCal({ view: st.view, pending: st.pending, today: O.todayIso(app.now()),
+                                         from: e.from ? e.from.value : '', to: e.to ? e.to.value : '' });
+  }
+  function rpOpen(app) {
+    const O = root.NietteOverview, e = rpEls(app);
+    if (!e.pop) return;
+    const today = O.todayIso(app.now());
+    app.rp = { view: O.rangeView({ from: e.from && e.from.value, to: e.to && e.to.value }, today), pending: '' };
+    e.pop.hidden = false;
+    if (e.btn) e.btn.setAttribute('aria-expanded', 'true');
+    rpDraw(app);
+    const first = e.cal && (e.cal.querySelector('.rp-end:not([disabled])') || e.cal.querySelector('.rp-day:not([disabled])'));
+    if (first && first.focus) first.focus();
+  }
+  function rpClose(app, focusBtn) {
+    const e = rpEls(app);
+    if (e.pop) e.pop.hidden = true;
+    if (e.btn) { e.btn.setAttribute('aria-expanded', 'false'); if (focusBtn && e.btn.focus) e.btn.focus(); }
+    if (app.rp) app.rp.pending = '';
+  }
+  // После своих дат: подпись кнопки и быстрые периоды — без перерисовки полосы
+  // (поля дат должны остаться теми же элементами).
+  function rpSync(app) {
+    const O = root.NietteOverview, e = rpEls(app), ui = app.ovUi;
+    const t = O.rangeText({ from: ui.from <= ui.to ? ui.from : ui.to, to: ui.from <= ui.to ? ui.to : ui.from });
+    if (e.text) e.text.textContent = t;
+    if (e.btn) e.btn.setAttribute('aria-label', 'Период: ' + t + '. Выбрать даты');
+    app.root.querySelectorAll('[data-action="ov-preset"]').forEach(b => {
+      b.classList.toggle('on', ui.preset === b.getAttribute('data-preset'));
+      b.setAttribute('aria-pressed', String(ui.preset === b.getAttribute('data-preset')));
+    });
+  }
+  function rpApply(app, from, to) {
+    const e = rpEls(app);
+    if (e.from) e.from.value = from;
+    if (e.to) e.to.value = to;
+    app.ovUi.preset = 'custom';
+    app.ovUi.from = from;
+    app.ovUi.to = to;
+    rpSync(app);
+    rpClose(app, true);
+    rerenderPeriodScreen(app, true);
+  }
+
   function saveOvPrefs(app) {
     try { root.localStorage.setItem(OV_PREFS, JSON.stringify({ preset: app.ovUi.preset, grouping: app.ovUi.grouping })); }
     catch (e) { /* приватный режим — просто не запоминаем */ }
@@ -2946,9 +3004,21 @@
     });
 
     rootEl.addEventListener('click', async ev => {
+      // Окошко периода закрывается щелчком мимо него.
+      if (rpIsOpen(app) && !(ev.target && ev.target.closest && ev.target.closest('#ovRange'))) rpClose(app);
       const el = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
       if (!el) return;
       const action = el.getAttribute('data-action');
+      if (action === 'rp-toggle') return rpIsOpen(app) ? rpClose(app, true) : (periodReady(app) ? rpOpen(app) : undefined);
+      if ((action === 'rp-prev' || action === 'rp-next') && app.rp) {
+        app.rp.view = root.NietteOverview.shiftMonth(app.rp.view, action === 'rp-prev' ? -1 : 1);
+        return rpDraw(app);
+      }
+      if (action === 'rp-day' && app.rp && periodReady(app)) {
+        const r = root.NietteOverview.rangeClick(app.rp.pending, el.getAttribute('data-day'));
+        if (r.pending) { app.rp.pending = r.pending; rpDraw(app); const b = rpEls(app).cal.querySelector('.rp-pending'); if (b && b.focus) b.focus(); return; }
+        return rpApply(app, r.from, r.to);
+      }
       if (action === 'logout') {
         try { await app.client.auth.signOut(); } catch (e) { /* выходим в любом случае */ }
         return showLogin(app);
@@ -3193,7 +3263,9 @@
       app.ovUi.preset = 'custom';
       app.ovUi.from = from.value;
       app.ovUi.to = to.value;
+      rpSync(app);
       rerenderPeriodScreen(app, true);
+      if (rpIsOpen(app) && app.rp) { app.rp.pending = ''; rpDraw(app); }
     });
 
     // Подсказка графика: наведение, касание и стрелки с клавиатуры. Графиков
@@ -3241,6 +3313,7 @@
     });
     rootEl.addEventListener('focusout', ev => { if (isChart(ev.target)) tipHide(ev.target); });
     rootEl.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape' && rpIsOpen(app)) { ev.preventDefault(); return rpClose(app, true); }
       if (!isChart(ev.target)) return;
       const spec = screenCharts(app)[ev.target.id];
       if (!spec) return;

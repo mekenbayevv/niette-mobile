@@ -230,17 +230,100 @@
     const btn = p => '<button type="button" class="seg' + (ui.preset === p.key ? ' on' : '') +
       '" data-action="ov-preset" data-preset="' + p.key + '" aria-pressed="' + (ui.preset === p.key) + '">' +
       esc(p.label) + '</button>';
+    // «Дата с» и «Дата по» — одним полем (10.12.2026): кнопка с периодом,
+    // по нажатию — календарь, первый щелчок — начало, второй — конец. Два
+    // поля дат остались внутри окошка: ввести дату с клавиатуры.
     return '<div class="filters" role="group" aria-label="Период">' +
       '<div class="seg-row quick">' + PRESETS.map(btn).join('') + '</div>' +
-      '<div class="dates">' +
-        '<div class="f-group"><label class="f-label" for="ovFrom">Дата с</label>' +
-          '<input id="ovFrom" type="date" value="' + esc(rg.from) + '"></div>' +
-        '<div class="f-group"><label class="f-label" for="ovTo">Дата по</label>' +
-          '<input id="ovTo" type="date" value="' + esc(rg.to) + '"></div>' +
+      '<div class="f-group rp" id="ovRange"><span class="f-label" aria-hidden="true">Период</span>' +
+        '<button type="button" class="rp-btn" id="ovRangeBtn" data-action="rp-toggle" aria-haspopup="dialog" aria-expanded="false" ' +
+          'aria-controls="ovRangePop" aria-label="Период: ' + esc(rangeText(rg)) + '. Выбрать даты">' +
+          '<span class="rp-ico" aria-hidden="true">📅</span> <span id="ovRangeText">' + esc(rangeText(rg)) + '</span></button>' +
+        '<div class="rp-pop" id="ovRangePop" role="dialog" aria-label="Выбор периода" hidden>' +
+          '<div class="rp-cal" id="ovRangeCal"></div>' +
+          '<div class="dates rp-inputs">' +
+            '<div class="f-group"><label class="f-label" for="ovFrom">Дата с</label>' +
+              '<input id="ovFrom" type="date" value="' + esc(rg.from) + '"></div>' +
+            '<div class="f-group"><label class="f-label" for="ovTo">Дата по</label>' +
+              '<input id="ovTo" type="date" value="' + esc(rg.to) + '"></div>' +
+          '</div>' +
+        '</div>' +
       '</div>' +
       (o.groupings ? '<div class="f-group"><span class="f-label" aria-hidden="true">Группировка</span>' +
         renderGroupings(ui.grouping) + '</div>' : '') +
       '</div>';
+  }
+
+  // ── Период одним полем: подпись и календарь ───────────────────────────────
+  // «01.12 – 10.12.2026»; год один раз, если совпадает; один день — одной датой.
+  function rangeText(rg) {
+    if (!rg || !rg.from || !rg.to) return 'Выберите даты';
+    if (rg.from === rg.to) return dmy(rg.from);
+    return (rg.from.slice(0, 4) === rg.to.slice(0, 4) ? dm(rg.from) : dmy(rg.from)) + ' – ' + dmy(rg.to);
+  }
+  const MONTHS = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+  const WD = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+  // 'YYYY-MM' ± n месяцев.
+  function shiftMonth(ym, n) {
+    const y = Number(ym.slice(0, 4)), m = Number(ym.slice(5, 7)) - 1 + n;
+    const yy = y + Math.floor(m / 12), mm = ((m % 12) + 12) % 12;
+    return yy + '-' + pad(mm + 1);
+  }
+  // Недели месяца с понедельника; чужие дни — null.
+  function monthWeeks(ym) {
+    const y = Number(ym.slice(0, 4)), m = Number(ym.slice(5, 7));
+    const first = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7, n = daysInMonth(y, m), cells = [];
+    for (let i = 0; i < first; i++) cells.push(null);
+    for (let d = 1; d <= n; d++) cells.push(ym + '-' + pad(d));
+    while (cells.length % 7) cells.push(null);
+    const weeks = [];
+    for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
+    return weeks;
+  }
+  // Какой месяц слева при открытии: два месяца, второй — месяц конца периода.
+  function rangeView(rg, today) {
+    const end = (rg && rg.to) || today;
+    return shiftMonth(end.slice(0, 7), -1);
+  }
+  // st: { view: 'YYYY-MM' (левый месяц), from, to, pending (первый щелчок), today, min }.
+  // Дни после сегодня и до min — недоступны.
+  function renderRangeCal(st) {
+    const months = [st.view, shiftMonth(st.view, 1)];
+    const lo = st.pending || st.from, hi = st.pending ? st.pending : st.to;
+    const prevBtn = cls => '<button type="button" class="rp-nav' + cls + '" data-action="rp-prev" aria-label="Предыдущий месяц">‹</button>';
+    const month = (ym, i) => '<div class="rp-month">' +
+      '<div class="rp-head">' +
+        // Слева ‹; справа › — и ‹ для телефона: там виден только правый месяц.
+        (i === 0 ? prevBtn('') : prevBtn(' rp-nav-mob')) +
+        '<span class="rp-title">' + MONTHS[Number(ym.slice(5, 7)) - 1] + ' ' + ym.slice(0, 4) + '</span>' +
+        (i === 1 ? '<button type="button" class="rp-nav" data-action="rp-next" aria-label="Следующий месяц"' +
+          (st.today && ym >= st.today.slice(0, 7) ? ' disabled' : '') + '>›</button>' : '<span class="rp-nav-gap"></span>') +
+      '</div>' +
+      '<table class="rp-grid" role="grid"><thead><tr>' + WD.map(w => '<th scope="col">' + w + '</th>').join('') + '</tr></thead><tbody>' +
+      monthWeeks(ym).map(w => '<tr>' + w.map(day => {
+        if (!day) return '<td></td>';
+        const off = (st.today && day > st.today) || (st.min && day < st.min);
+        const cls = ['rp-day'];
+        if (st.pending && day === st.pending) cls.push('rp-pending');
+        else if (!st.pending && lo && hi && day >= lo && day <= hi) {
+          cls.push('rp-in');
+          if (day === lo) cls.push('rp-start');
+          if (day === hi) cls.push('rp-end');
+        }
+        if (day === st.today) cls.push('rp-today');
+        return '<td><button type="button" class="' + cls.join(' ') + '" data-action="rp-day" data-day="' + day + '"' +
+          (off ? ' disabled' : '') + ' aria-label="' + dmy(day) + '"' +
+          (cls.indexOf('rp-in') >= 0 || cls.indexOf('rp-pending') >= 0 ? ' aria-pressed="true"' : '') + '>' +
+          Number(day.slice(8)) + '</button></td>';
+      }).join('') + '</tr>').join('') + '</tbody></table></div>';
+    return '<div class="rp-hint">' + (st.pending ? 'Начало — ' + dmy(st.pending) + '. Выберите конец периода' : 'Выберите начало периода') + '</div>' +
+      '<div class="rp-months">' + months.map(month).join('') + '</div>';
+  }
+  // Щелчок по дню: первый — начало (ждём второй), второй — готовый период
+  // (порядок щелчков не важен). Возвращает { pending } или { from, to }.
+  function rangeClick(pending, day) {
+    if (!pending) return { pending: day };
+    return pending <= day ? { from: pending, to: day } : { from: day, to: pending };
   }
 
   // Изменение к прошлому периоду одной строкой: стрелка и знак несут
@@ -525,6 +608,7 @@
   root.NietteOverview = {
     CHANNELS, PRESETS, GROUPINGS,
     todayIso, addDays, spanDays, presetRange, prevRange, bucketOf, monthsSpanned, rangeLabel,
+    rangeText, shiftMonth, monthWeeks, rangeView, renderRangeCal, rangeClick,
     minDay, channelsOf, totals, buildSeries, recordIndex, compact, niceMax, topRounded,
     renderFilters, renderHero, renderRibbon, renderLegend, renderGroupings, renderChart, deltaLine,
     channelStats, renderChannelStat, channelTooltipHtml, plural,
