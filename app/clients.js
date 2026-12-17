@@ -536,42 +536,44 @@
     newest:  { label: 'Новые сверху',       cmp: (a, b) => String(b.first_at || '').localeCompare(String(a.first_at || '')) }
   };
 
-  function filterBase(rows, query, sortKey) {
-    const q = String(query || '').trim().toLowerCase();
-    const out = q
-      ? rows.filter(r => (String(r.name || '') + ' ' + String(r.city || '')).toLowerCase().indexOf(q) !== -1)
-      : rows.slice();
-    const cmp = (SORTS[sortKey] || SORTS.revenue).cmp;
-    return out.sort((a, b) => cmp(a, b) || String(a.client_key).localeCompare(String(b.client_key)));
-  }
+  // filterBase — ниже, у фильтров базы (как в старом дашборде).
 
   const RISK_BADGE = { 'высокий': 'bad', 'средний': 'warn' };
 
-  function renderBaseTable(rows, riskByKey, limit) {
+  // ex — exportIndex (client_export) или null. С ним в строке телефон и
+  // статус по ритму клиента — тот же, что у чипов; без него — риск из снимка.
+  function renderBaseTable(rows, riskByKey, limit, ex) {
     if (!rows.length) return empty('Никого не нашлось.');
     const shown = rows.slice(0, limit);
     const body = shown.map(r => {
       const risk = riskByKey[r.client_key];
+      const x = ex ? ex.get(String(r.client_key)) : null;
+      const tier = x && TIERS[x.risk];
+      const status = tier
+        ? '<span class="badge ' + tier.cls + '">' + tier.dot + NBSP + esc(tier.label) + '</span>' + (x.returned ? ' 🔄' : '')
+        : (risk && RISK_BADGE[risk] ? '<span class="badge ' + RISK_BADGE[risk] + '">' + esc(risk) + '</span>' : '');
       // Прибыль клиента — строгая: NULL, если хоть один его заказ без
       // себестоимости. Тогда рядом сумма по известным, с пометкой.
       const profit = isNum(r.profit) ? money(r.profit)
         : (isNum(r.profit_partial) ? '<span class="muted" title="Не все заказы посчитаны">≥' + NBSP + money(r.profit_partial) + '</span>' : '—');
       return '<tr>' +
         '<th scope="row"><div class="who">' + esc(r.name || '—') + '</div>' +
-          '<div class="where">' + esc(r.city || '') + (r.entry_mini ? ' · вход с мини-пака' : '') + '</div></th>' +
+          '<div class="where">' + esc(r.city || '') + (r.entry_mini ? ' · вход с мини-пака' : '') +
+            (x && x.phone ? ' · ' + esc(phoneText(x.phone)) : '') + '</div>' +
+          (x && x.note ? '<div class="where" title="Примечание">📝 ' + esc(x.note) + '</div>' : '') + '</th>' +
         '<td class="num">' + int(r.orders) + '</td>' +
         '<td class="num">' + money(r.revenue) + '</td>' +
         '<td class="num">' + profit + '</td>' +
         '<td class="num">' + date(r.first_at) + '</td>' +
         '<td class="num">' + date(r.last_at) + '</td>' +
         '<td class="num">' + days(r.gap_days) + '</td>' +
-        '<td class="num">' + (risk && RISK_BADGE[risk] ? '<span class="badge ' + RISK_BADGE[risk] + '">' + esc(risk) + '</span>' : '') + '</td>' +
+        '<td class="num">' + status + '</td>' +
       '</tr>';
     }).join('');
     return '<div class="table-scroll tall"><table class="grid sticky-first">' +
       '<thead><tr><th scope="col">Клиент</th><th scope="col">Заказов</th><th scope="col">Выручка</th>' +
       '<th scope="col">Прибыль</th><th scope="col">Первый заказ</th><th scope="col">Последний</th>' +
-      '<th scope="col">Интервал</th><th scope="col">Риск</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
+      '<th scope="col">Интервал</th><th scope="col">' + (ex ? 'Статус' : 'Риск') + '</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
       (rows.length > shown.length
         ? '<button type="button" class="more" data-action="base-more">Ещё ' +
           int(Math.min(50, rows.length - shown.length)) + ' из ' + int(rows.length - shown.length) + '</button>'
@@ -859,25 +861,233 @@
       '</div>';
   }
 
-  // ── Выгрузка клиентов (sql/35_client_export.sql) ──────────────────────────
-  // client_export() отдаёт клиентов с заказами: {name, city, phone (10 цифр
-  // или null), orders: [{d — день заказа, s — день выдачи, sum, items}]}.
-  // Здесь — строка файла: сколько принёс, дни с последнего заказа и между
-  // двумя последними покупками. Покупка — день, как в «Главном о клиентах»:
-  // два заказа в один день — одна покупка, промежуток между ними не ноль, а
-  // пусто. Дни считаются по дню ЗАКАЗА, today — 'YYYY-MM-DD' по часам
-  // телефона. Неизвестное — пусто, не ноль.
+  // ── База клиентов: фильтры и выгрузка (sql/35_client_export.sql) ─────────
+  // Фильтры — как в старом дашборде (Dashboard.html: _cliDirSearched,
+  // _cliDirFiltered, _drawCliChips): поиск, город, выручка за всё время,
+  // чипы. Таблица стоит на снимке snap_client_base и видна сразу;
+  // client_export() приходит в фоне и добавляет к строке то, чего в снимке
+  // нет: телефон, примечание, номера заказов, ритм (тир риска, «вернулся»).
+  // До её прихода чипы ритма и телефона выключены, а не врут нулями.
+  //
+  // client_export(): [{key, name, city, phone (11 цифр или null), note,
+  // orders: [{id, d — день заказа, s — день выдачи, sum, items}]}].
   const DAY_MS = 86400000;
   function dayNum(v) {
     const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(v || '');
     return m ? Math.round(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / DAY_MS) : null;
   }
-  // 8 (705) 943-05-21: с «+» Excel принял бы номер за формулу.
+  function digits(v) { return String(v === null || v === undefined ? '' : v).replace(/\D/g, ''); }
+  // 8 (701) 123-45-67: с «+» Excel принял бы номер за формулу.
   function phoneText(p) {
-    const d = String(p === null || p === undefined ? '' : p).replace(/\D/g, '');
+    let d = digits(p);
+    if (d.length === 11 && (d[0] === '7' || d[0] === '8')) d = d.slice(1);
     return d.length === 10 ? '8 (' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6, 8) + '-' + d.slice(8) : '';
   }
-  function exportRows(clients, today) {
+
+  // Ритм клиента — порт clientRhythm_ (kaspi_script.js) строка в строку:
+  // интервалы между заказами по дню ВЫДАЧИ (два заказа в один день — интервал
+  // 0, как там); при ≥3 заказах пороги от медианы интервала ×1,5 / ×3 / ×6,
+  // зажатые 10–120 / 21–150 / 45–180 дней, иначе календарные 30 / 45 / 90.
+  // «Вернулся» — последний интервал ≥21 дня и ≥2,5× медианы прежних, и клиент
+  // сейчас активен. Одно отличие: дни — календарные, старый код делил на сутки
+  // разницу с текущим МОМЕНТОМ и после полудня округлял на день вверх.
+  function median(a) {
+    if (!a.length) return null;
+    const s = a.slice().sort((x, y) => x - y), m = Math.floor(s.length / 2);
+    return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2);
+  }
+  function rhythm(dates, today) {
+    const t = typeof today === 'number' ? today : dayNum(today);
+    const list = (dates || []).map(dayNum).filter(v => v !== null).sort((a, b) => a - b);
+    const out = { risk: 'active', returned: false, daysSinceLast: null, coolAt: 30, riskAt: 45, goneAt: 90, relative: false };
+    if (!list.length || t === null) { out.risk = 'churned'; return out; }
+    out.daysSinceLast = Math.max(0, t - list[list.length - 1]);
+    const gaps = [];
+    for (let i = 1; i < list.length; i++) gaps.push(Math.max(0, list[i] - list[i - 1]));
+    const med = median(gaps);
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    if (gaps.length >= 2 && med > 0) {
+      out.coolAt = clamp(Math.round(med * 1.5), 10, 120);
+      out.riskAt = clamp(Math.round(med * 3), 21, 150);
+      out.goneAt = clamp(Math.round(med * 6), 45, 180);
+      out.relative = true;
+    }
+    const d = out.daysSinceLast;
+    out.risk = d >= out.goneAt ? 'churned' : d >= out.riskAt ? 'atrisk' : d >= out.coolAt ? 'cooling' : 'active';
+    if (gaps.length >= 2) {
+      const last = gaps[gaps.length - 1], base = median(gaps.slice(0, -1));
+      if (base !== null && last >= 21 && last >= base * 2.5 && out.risk === 'active') out.returned = true;
+    }
+    return out;
+  }
+  const TIERS = {
+    active:  { label: 'активный', dot: '🟢', cls: 'good' },
+    cooling: { label: 'остывает', dot: '🟡', cls: 'warn' },
+    atrisk:  { label: 'риск',     dot: '🟠', cls: 'warn' },
+    churned: { label: 'ушёл',     dot: '🔴', cls: 'bad' }
+  };
+
+  // Ключ клиента → что добавила client_export(). today — 'YYYY-MM-DD'.
+  function exportIndex(clients, today) {
+    const map = new Map();
+    (clients || []).forEach(c => {
+      if (!c || !c.key) return;
+      const rh = rhythm((c.orders || []).map(o => o.s || o.d), today);
+      map.set(String(c.key), {
+        raw: c, phone: digits(c.phone), note: String(c.note || ''),
+        oids: (c.orders || []).map(o => digits(o.id)).filter(Boolean),
+        risk: rh.risk, returned: rh.returned
+      });
+    });
+    return map;
+  }
+
+  // Чипы — порядок и подписи старого дашборда. need: нужен ли ответ
+  // client_export() (без него чип выключен).
+  const BASE_SEGS = [
+    { key: 'all',      label: 'Все' },
+    { key: 'active',   label: '🟢 Активные',     need: true },
+    { key: 'cooling',  label: '🟡 Остывают',     need: true },
+    { key: 'atrisk',   label: '🟠 Риск',         need: true },
+    { key: 'churned',  label: '🔴 Ушли',         need: true },
+    { key: 'repeat',   label: '🔁 Повторные' },
+    { key: 'returned', label: '🔄 Вернулись',    need: true },
+    { key: 'hasphone', label: '☎ С номером',     need: true },
+    { key: 'nophone',  label: '☎ Без номера',    need: true },
+    { key: 'hasnote',  label: '📝 С примечанием', need: true }
+  ];
+  function segOf(key) { return BASE_SEGS.filter(x => x.key === key)[0] || BASE_SEGS[0]; }
+  function inSeg(r, x, seg) {
+    if (!seg || seg === 'all') return true;
+    if (seg === 'repeat') return num(r.orders) > 1;
+    if (!x) return false;
+    if (seg === 'returned') return x.returned;
+    if (seg === 'hasphone') return !!x.phone;
+    if (seg === 'nophone') return !x.phone;
+    if (seg === 'hasnote') return !!x.note;
+    return x.risk === seg;
+  }
+
+  // Фильтр f: {query, city ('' — все, '__none__' — без города), revMin,
+  // revMax (null — без границы), seg}. ex — exportIndex или null.
+  // Поиск — как _cliDirSearched: имя, город, примечание; цифры от 3 — ещё и
+  // телефон, от 4 — номер заказа (по цифрам: «KZ-123 456» = «000123456»).
+  function searchBase(rows, ex, f) {
+    f = f || {};
+    const q = String(f.query || '').trim().toLowerCase(), qd = digits(q);
+    const city = f.city || '';
+    const lo = isNum(f.revMin) ? Number(f.revMin) : null, hi = isNum(f.revMax) ? Number(f.revMax) : null;
+    return (rows || []).filter(r => {
+      const x = ex ? ex.get(String(r.client_key)) : null;
+      if (q && !(
+        String(r.name || '').toLowerCase().indexOf(q) >= 0 ||
+        String(r.city || '').toLowerCase().indexOf(q) >= 0 ||
+        (x && x.note.toLowerCase().indexOf(q) >= 0) ||
+        (x && qd.length >= 3 && x.phone.indexOf(qd) >= 0) ||
+        (x && qd.length >= 4 && x.oids.some(id => id.indexOf(qd) >= 0))
+      )) return false;
+      const rc = String(r.city || '').trim();
+      if (city === '__none__') { if (rc) return false; }
+      else if (city && rc !== city) return false;
+      const v = num(r.revenue);
+      if (lo !== null && v < lo) return false;
+      if (hi !== null && v > hi) return false;
+      return true;
+    });
+  }
+  function segCounts(rows, ex) {
+    const c = {};
+    BASE_SEGS.forEach(x => { c[x.key] = 0; });
+    rows.forEach(r => {
+      const x = ex ? ex.get(String(r.client_key)) : null;
+      BASE_SEGS.forEach(sg => { if (inSeg(r, x, sg.key)) c[sg.key]++; });
+    });
+    return c;
+  }
+
+  // Ползунок выручки — лог-шкала старого дашборда (_cliRevVal / _cliRevPos /
+  // _cliRevSnap): позиция 0…1000 → ₸ геометрически, крайние позиции —
+  // точные границы, порог округляется наружу и никого не теряет.
+  function revBounds(rows) {
+    const v = (rows || []).map(r => num(r.revenue));
+    return v.length ? { lo: Math.min.apply(null, v), hi: Math.max.apply(null, v) } : { lo: 0, hi: 0 };
+  }
+  function revVal(pos, b) {
+    if (!(b.hi > b.lo)) return b.lo;
+    const t = Math.min(1, Math.max(0, pos / 1000));
+    if (t <= 0) return b.lo;
+    if (t >= 1) return b.hi;
+    const a = Math.max(b.lo, 1);
+    return a * Math.pow(b.hi / a, t);
+  }
+  function revPos(val, b) {
+    if (!(b.hi > b.lo)) return 0;
+    const a = Math.max(b.lo, 1);
+    const v = Math.min(b.hi, Math.max(a, val || 0));
+    return Math.round(1000 * Math.log(v / a) / Math.log(b.hi / a));
+  }
+  function revSnap(v, up) {
+    if (!(v > 0)) return 0;
+    const step = v < 10000 ? 500 : v < 100000 ? 1000 : v < 1000000 ? 10000 : 50000;
+    return (up ? Math.ceil(v / step) : Math.floor(v / step)) * step;
+  }
+  function revLabel(f, b) {
+    const lo = isNum(f.revMin) ? Number(f.revMin) : b.lo, hi = isNum(f.revMax) ? Number(f.revMax) : b.hi;
+    return lo <= b.lo && hi >= b.hi ? 'весь диапазон' : int(lo) + ' – ' + int(hi) + NBSP + '₸';
+  }
+
+  // Город — по числу клиентов ↓ (Алматы и Астана сверху), «Без города» в конце.
+  function renderBaseFilters(rows, f) {
+    const cnt = new Map();
+    let none = 0;
+    (rows || []).forEach(r => { const c = String(r.city || '').trim(); if (c) cnt.set(c, (cnt.get(c) || 0) + 1); else none++; });
+    const opts = Array.from(cnt.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ru'));
+    const city = f.city || '';
+    const b = revBounds(rows);
+    const pMin = isNum(f.revMin) ? revPos(Number(f.revMin), b) : 0;
+    const pMax = isNum(f.revMax) ? revPos(Number(f.revMax), b) : 1000;
+    return '<div class="toolbar base-filters">' +
+      '<label class="toolbar-label" for="baseCity">Город</label>' +
+      '<select id="baseCity"><option value="">Все города (' + int((rows || []).length) + ')</option>' +
+        opts.map(t => '<option value="' + esc(t[0]) + '"' + (t[0] === city ? ' selected' : '') + '>' + esc(t[0]) + ' · ' + int(t[1]) + '</option>').join('') +
+        (none ? '<option value="__none__"' + (city === '__none__' ? ' selected' : '') + '>Без города · ' + int(none) + '</option>' : '') +
+      '</select>' +
+      '<span class="toolbar-label">Выручка за всё время:</span>' +
+      '<label class="sr-only" for="baseRevMin">Выручка от</label>' +
+      '<input id="baseRevMin" type="range" min="0" max="1000" step="1" value="' + pMin + '">' +
+      '<label class="sr-only" for="baseRevMax">Выручка до</label>' +
+      '<input id="baseRevMax" type="range" min="0" max="1000" step="1" value="' + pMax + '">' +
+      '<span id="baseRevLabel" class="toolbar-label">' + revLabel(f, b) + '</span>' +
+      '<button type="button" class="ghost small" data-action="base-reset">Сбросить фильтры</button>' +
+    '</div>';
+  }
+  // Счётчики — по набору ДО чипа (поиск + город + выручка), как в старом:
+  // иначе цифры на чипах врали бы про уже отфильтрованную таблицу.
+  function renderBaseChips(counts, seg, loaded, error) {
+    return '<div class="toolbar" role="group" aria-label="Кто">' + BASE_SEGS.map(sg => {
+      const off = sg.need && !loaded;
+      return '<button type="button" class="seg small' + (sg.key === seg ? ' on' : '') + '" data-action="base-seg" data-seg="' + sg.key + '"' +
+        (sg.key === seg ? ' aria-pressed="true"' : ' aria-pressed="false"') + (off ? ' disabled' : '') + '>' +
+        esc(sg.label) + ' <span class="muted">' + (off ? '…' : int(counts[sg.key])) + '</span></button>';
+    }).join('') + '</div>' +
+      (error ? '<p class="note">Телефоны, примечания и ритм не загрузились: ' + esc(error) + '</p>'
+             : (!loaded ? '<p class="note muted">Загружаю телефоны, примечания и ритм клиентов…</p>' : ''));
+  }
+
+  // Всё вместе: строки таблицы после поиска, города, выручки, чипа и сортировки.
+  function filterBase(rows, query, sortKey, ex, f) {
+    f = Object.assign({}, f || {}, { query: query });
+    const searched = searchBase(rows, ex || null, f);
+    const out = searched.filter(r => inSeg(r, ex ? ex.get(String(r.client_key)) : null, f.seg));
+    const cmp = (SORTS[sortKey] || SORTS.revenue).cmp;
+    return out.sort((a, b) => cmp(a, b) || String(a.client_key).localeCompare(String(b.client_key)));
+  }
+
+  // Строка файла: сколько принёс, дни с последнего заказа и между двумя
+  // последними покупками. Покупка — день, как в «Главном о клиентах»: два
+  // заказа в один день — одна покупка, промежуток между ними пуст. Дни — по
+  // дню ЗАКАЗА. Неизвестное — пусто, не ноль. Порядок клиентов — входной.
+  function exportRows(clients, today, ex) {
     const t = dayNum(today);
     return (clients || []).map(c => {
       const orders = (c.orders || []).slice().sort((a, b) =>
@@ -886,23 +1096,31 @@
       const last = days.length ? days[days.length - 1] : null;
       const prev = days.length > 1 ? days[days.length - 2] : null;
       const known = orders.length > 0 && orders.every(o => isNum(o.sum));
+      const x = ex ? ex.get(String(c.key)) : null;
+      const rh = x || rhythm(orders.map(o => o.s || o.d), today);
       return {
         name: c.name || '', phone: phoneText(c.phone), city: c.city || '',
+        status: (TIERS[rh.risk] ? TIERS[rh.risk].label : '') + (rh.returned ? ', вернулся' : ''),
         orders: orders.length,
         total: known ? Math.round(orders.reduce((s, o) => s + Number(o.sum), 0)) : null,
         first: orders.length ? orders[0].d : null,
         last: orders.length ? orders[orders.length - 1].d : null,
         sinceLast: last !== null && t !== null ? t - last : null,
         gap: prev !== null ? last - prev : null,
+        note: c.note || '',
         history: orders.map(o => date(o.d) + ' · ' + money(o.sum) + ' · ' + (o.items || '—'))
       };
     });
   }
+  // Клиенты для файла — ровно строки таблицы после фильтров, в её порядке.
+  function exportClientsOf(rows, ex) {
+    return (rows || []).map(r => ex && ex.get(String(r.client_key))).filter(Boolean).map(x => x.raw);
+  }
   const EXPORT_COLS = [
-    ['name', 'Имя'], ['phone', 'Телефон'], ['city', 'Город'], ['orders', 'Заказов'],
+    ['name', 'Имя'], ['phone', 'Телефон'], ['city', 'Город'], ['status', 'Статус'], ['orders', 'Заказов'],
     ['total', 'Принёс всего, ₸'], ['first', 'Первый заказ'], ['last', 'Последний заказ'],
     ['sinceLast', 'Дней с последнего заказа'], ['gap', 'Дней между последней и предпоследней покупкой'],
-    ['history', 'История заказов (дата заказа · сумма · что взял)']
+    ['note', 'Примечание'], ['history', 'История заказов (дата заказа · сумма · что взял)']
   ];
   // Ячейка CSV. Текст с = + - @ в начале Excel исполнил бы как формулу — имя
   // покупателя вводил человек, поэтому перед ним апостроф.
@@ -932,6 +1150,7 @@
     monthKey, fromMonth, monthMix, renderMonthMix,
     LTV_METRICS, LTV_DIMS, LTV_GROUPS, LTV_MIN_N, ltvCurves, renderLtvCurve,
     SUM_GROUPS, SUM_H, SUM_MIN_N, summaryIndex, paybackOf, renderSummary, renderSummaryPayback,
-    phoneText, exportRows, EXPORT_COLS, csvCell, exportCsv
+    phoneText, rhythm, TIERS, exportIndex, BASE_SEGS, segOf, searchBase, segCounts, revBounds, revVal, revPos, revSnap, revLabel,
+    renderBaseFilters, renderBaseChips, exportRows, exportClientsOf, EXPORT_COLS, csvCell, exportCsv
   };
 })(typeof window !== 'undefined' ? window : globalThis);

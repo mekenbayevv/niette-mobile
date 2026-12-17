@@ -697,64 +697,107 @@
     return C.renderRisk(app.data.risk, app.ui.riskLevel, app.ui.riskAll ? Infinity : RISK_STEP);
   }
 
+  // ── База клиентов: фильтры как в старом дашборде, выгрузка в Excel ────────
+  // Таблица — из снимка snap_client_base, видна сразу. client_export() (sql/35)
+  // грузится в фоне один раз на заход: телефон, примечание, номера заказов и
+  // ритм клиента для чипов. Фильтры и чипы меняют только #baseChips и
+  // #baseBody — поле поиска остаётся тем же элементом, фокус не прыгает.
+  function baseFilter(app) {
+    const u = app.ui;
+    return { query: u.baseQuery, city: u.baseCity, revMin: u.baseRevMin, revMax: u.baseRevMax, seg: u.baseSeg };
+  }
+  function baseEx(app) { return app.exp && app.exp.map ? app.exp.map : null; }
+  function baseRows(app) {
+    return C.filterBase(app.data.base, app.ui.baseQuery, app.ui.baseSort, baseEx(app), baseFilter(app));
+  }
   function baseToolbar(app) {
     const opts = Object.keys(C.SORTS).map(k =>
       '<option value="' + k + '"' + (k === app.ui.baseSort ? ' selected' : '') + '>' + C.esc(C.SORTS[k].label) + '</option>').join('');
     return '<div class="toolbar">' +
-      '<label class="sr-only" for="baseSearch">Поиск по имени и городу</label>' +
-      '<input id="baseSearch" type="search" placeholder="Имя или город" value="' + C.esc(app.ui.baseQuery) + '">' +
+      '<label class="sr-only" for="baseSearch">Поиск: имя, город, телефон, № заказа, примечание</label>' +
+      '<input id="baseSearch" type="search" placeholder="Имя, город, телефон, № заказа, примечание…" value="' + C.esc(app.ui.baseQuery) + '">' +
       '<label class="sr-only" for="baseSort">Сортировка</label>' +
       '<select id="baseSort">' + opts + '</select>' +
-      '<button type="button" class="ghost small" data-action="client-export"' + (app.exporting ? ' disabled' : '') +
-      '>Выгрузить клиентов (Excel)</button>' +
-      '<span id="exportMsg" class="toolbar-label" role="status"></span></div>';
+      '<button type="button" class="ghost small" data-action="client-export">' + exportLabel(app) + '</button>' +
+      '<span id="exportMsg" class="toolbar-label" role="status"></span></div>' +
+      '<div id="baseFilters">' + C.renderBaseFilters(app.data.base, baseFilter(app)) + '</div>';
+  }
+  function exportLabel(app) {
+    if (!baseEx(app)) return '⬇ Excel';
+    return '⬇ Excel · ' + C.int(C.exportClientsOf(baseRows(app), baseEx(app)).length);
+  }
+  function baseChipsHtml(app) {
+    const searched = C.searchBase(app.data.base, baseEx(app), baseFilter(app));
+    return C.renderBaseChips(C.segCounts(searched, baseEx(app)), app.ui.baseSeg, !!baseEx(app),
+                             app.exp && app.exp.error ? app.exp.error : '');
+  }
+  function baseBodyHtml(app) {
+    const rows = baseRows(app);
+    const f = baseFilter(app);
+    const filtered = f.query || f.city || C.isNum(f.revMin) || C.isNum(f.revMax) || (f.seg && f.seg !== 'all');
+    return '<div class="count muted">' + (filtered ? 'Нашлось ' : 'Всего ') + C.int(rows.length) + '</div>' +
+      C.renderBaseTable(rows, app.riskByKey, app.ui.baseLimit, baseEx(app));
+  }
+  // Перерисовать то, что зависит от фильтров, не трогая поля ввода.
+  function refreshBase(app) {
+    const r = app.root;
+    const chips = r.querySelector('#baseChips'); if (chips) chips.innerHTML = baseChipsHtml(app);
+    const body = r.querySelector('#baseBody'); if (body) body.innerHTML = baseBodyHtml(app);
+    const lab = r.querySelector('#baseRevLabel'); if (lab) lab.textContent = C.revLabel(baseFilter(app), C.revBounds(app.data.base));
+    const btn = r.querySelector('[data-action="client-export"]'); if (btn) btn.textContent = exportLabel(app);
+  }
+  function baseSectionHtml(app) {
+    return baseToolbar(app) + '<div id="baseChips">' + baseChipsHtml(app) + '</div>' +
+      '<div id="baseBody">' + baseBodyHtml(app) + '</div>';
   }
 
-  // Выгрузка клиентов (sql/35): по нажатию — client_export() из базы, файл
-  // собирает clients.js. Снимка у выгрузки нет: телефоны в общий снимок не
-  // кладём, а жмут кнопку редко; ответ ~3 с.
+  // client_export() — в фоне, один раз на загрузку экрана. Ответа нет — чипы
+  // ритма и телефона выключены с причиной, таблица работает как была.
+  async function loadExport(app) {
+    if (app.exp) return;
+    const g = app.gen;
+    app.exp = { loading: true };
+    let res;
+    try { res = await app.client.rpc('client_export'); } catch (e) { res = { error: e }; }
+    if (g !== app.gen || !app.exp || !app.exp.loading) return;
+    if (!res || res.error || !Array.isArray(res.data)) {
+      const e = (res && res.error) || new Error('пустой ответ');
+      const msg = String((e && e.message) || '');
+      app.exp = { error: /client_export/.test(msg) && /does not exist|could not find/i.test(msg)
+        ? 'в базе нет client_export() — выполните sql/35_client_export.sql, затем sql/12_auth.sql'
+        : humanError(e, '') };
+    } else {
+      app.exp = { map: C.exportIndex(res.data, localIso(app.now())), list: res.data };
+    }
+    if (app.route === 'clients' && app.data) refreshBase(app);
+  }
+
   function localIso(d) {
     const p = n => String(n).padStart(2, '0');
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
   }
-  async function clientExport(app) {
-    if (app.exporting) return;
-    const g = app.gen;
+  // Выгрузка — ровно строки таблицы после фильтров, в её порядке. В базу
+  // не ходит: всё уже пришло с client_export().
+  function clientExport(app) {
     const say = t => { const m = app.root.querySelector('#exportMsg'); if (m) m.textContent = t; };
-    const btn = () => app.root.querySelector('[data-action="client-export"]');
-    app.exporting = true;
-    if (btn()) btn().disabled = true;
-    say('Готовлю файл…');
-    try {
-      const r = await app.client.rpc('client_export');
-      if (g !== app.gen) return;
-      if (!r || r.error) throw (r && r.error) || new Error('пустой ответ');
-      const today = localIso(new Date());
-      const rows = C.exportRows(Array.isArray(r.data) ? r.data : [], today);
-      const doc = app.root.ownerDocument;
-      const url = root.URL.createObjectURL(new root.Blob([C.exportCsv(rows)], { type: 'text/csv;charset=utf-8' }));
-      const a = doc.createElement('a');
-      a.href = url;
-      a.download = 'Клиенты NIETTE ' + today + '.csv';
-      doc.body.appendChild(a);
-      a.click();
-      a.remove();
-      root.setTimeout(() => { try { root.URL.revokeObjectURL(url); } catch (e) { /* */ } }, 10000);
-      say('Готово: ' + C.int(rows.length) + ' клиентов, с телефоном ' + C.int(rows.filter(x => x.phone).length) + '.');
-    } catch (e) {
-      say(/client_export/.test(String((e && e.message) || '')) && /does not exist|could not find/i.test(String((e && e.message) || ''))
-        ? 'Выгрузки нет в базе — выполните sql/35_client_export.sql, затем sql/12_auth.sql.'
-        : humanError(e, 'Выгрузка'));
-    } finally {
-      app.exporting = false;
-      if (btn()) btn().disabled = false;
+    if (!baseEx(app)) {
+      say(app.exp && app.exp.error ? 'Выгрузка недоступна: ' + app.exp.error : 'Ещё загружаю базу — нажмите через пару секунд.');
+      return;
     }
-  }
-
-  function baseBodyHtml(app) {
-    const rows = C.filterBase(app.data.base, app.ui.baseQuery, app.ui.baseSort);
-    return '<div class="count muted">' + (app.ui.baseQuery ? 'Нашлось ' : 'Всего ') + C.int(rows.length) + '</div>' +
-      C.renderBaseTable(rows, app.riskByKey, app.ui.baseLimit);
+    const today = localIso(app.now());
+    const clients = C.exportClientsOf(baseRows(app), baseEx(app));
+    if (!clients.length) { say('Под фильтры никто не попал — выгружать нечего.'); return; }
+    const rows = C.exportRows(clients, today, baseEx(app));
+    const doc = app.root.ownerDocument;
+    const url = root.URL.createObjectURL(new root.Blob([C.exportCsv(rows)], { type: 'text/csv;charset=utf-8' }));
+    const a = doc.createElement('a');
+    a.href = url;
+    a.download = 'Клиенты NIETTE ' + today + '.csv';
+    doc.body.appendChild(a);
+    a.click();
+    a.remove();
+    root.setTimeout(() => { try { root.URL.revokeObjectURL(url); } catch (e) { /* */ } }, 10000);
+    say('Выгружено: ' + C.int(rows.length) + ', с телефоном ' + C.int(rows.filter(x => x.phone).length) + '.');
   }
 
   function screenHtml(app) {
@@ -784,7 +827,7 @@
                   or(e, 'entry', () => C.renderEntry(d.entry)), { icon: '🚪' }) +
         '</div>' +
         section('base', 'База клиентов', 'Клиент = имя + фамилия + город · только выданные заказы Kaspi',
-                or(e, 'base', () => baseToolbar(app) + '<div id="baseBody">' + baseBodyHtml(app) + '</div>'), { icon: '🗂' }) +
+                or(e, 'base', () => baseSectionHtml(app)), { icon: '🗂' }) +
         section('notes', 'Как читать эти числа', '', C.renderNotes(), { icon: 'ℹ️' })) });
   }
 
@@ -1130,7 +1173,7 @@
   function resetScreens(app) {
     app.gen = (app.gen || 0) + 1;
     app.me = null;
-    app.data = null; app.errors = {}; app.riskByKey = {}; app.synced = null; app.snapAt = null; app.snapNever = false;
+    app.data = null; app.exp = null; app.errors = {}; app.riskByKey = {}; app.synced = null; app.snapAt = null; app.snapNever = false;
     app.ov = null; app.ovView = null; app.kp = null; app.kpView = null; app.oz = null; app.ozView = null;
     app.an = null; app.anView = null; app.st = null; app.stForm = null; app.b2b = null; app.b2bModel = null;
     if (app.b2bUi) app.b2bUi.card = null;
@@ -1194,6 +1237,7 @@
     app.snapNever = res.snapNever;
     app.loadedAt = new Date();
     if (app.route === 'clients') renderScreen(app);
+    if (!res.errors.base) loadExport(app);
   }
 
   // ── «Обзор» ───────────────────────────────────────────────────────────────
@@ -3069,7 +3113,7 @@
       }
       if (action === 'refresh') {
         if (!app.session) return showLogin(app);
-        if (app.route === 'clients') app.data = null;
+        if (app.route === 'clients') { app.data = null; app.exp = null; }
         else if (app.route === 'kaspi') app.kp = null;
         else if (app.route === 'ozon') app.oz = null;
         else if (app.route === 'analytics') app.an = null;
@@ -3238,6 +3282,22 @@
         return;
       }
       if (action === 'client-export') { clientExport(app); return; }
+      if (action === 'base-seg' || action === 'base-reset') {
+        if (app.route !== 'clients' || !app.data) return;
+        if (action === 'base-seg') {
+          app.ui.baseSeg = C.segOf(el.getAttribute('data-seg')).key;
+        } else {
+          Object.assign(app.ui, { baseQuery: '', baseCity: '', baseRevMin: null, baseRevMax: null, baseSeg: 'all' });
+          const q = rootEl.querySelector('#baseSearch'); if (q) q.value = '';
+          const fl = rootEl.querySelector('#baseFilters'); if (fl) fl.innerHTML = C.renderBaseFilters(app.data.base, baseFilter(app));
+        }
+        app.ui.baseLimit = BASE_STEP;
+        refreshBase(app);
+        const again = rootEl.querySelector(action === 'base-seg'
+          ? '[data-action="base-seg"][data-seg="' + app.ui.baseSeg + '"]' : '[data-action="base-reset"]');
+        if (again && again.focus) again.focus();
+        return;
+      }
       if (action === 'risk-all') {
         app.ui.riskAll = true;
         const body = rootEl.querySelector('#riskBody');
@@ -3280,11 +3340,21 @@
     // Поиск и сортировка перерисовывают только таблицу: поле поиска остаётся
     // тем же элементом, и фокус с курсором не прыгают на каждой букве.
     rootEl.addEventListener('input', ev => {
-      if (!app.data || !ev.target || ev.target.id !== 'baseSearch') return;
-      app.ui.baseQuery = ev.target.value;
+      if (!app.data || !ev.target) return;
+      const id = ev.target.id;
+      if (id === 'baseSearch') app.ui.baseQuery = ev.target.value;
+      else if (id === 'baseRevMin' || id === 'baseRevMax') {
+        // Ручки не проходят друг сквозь друга; крайняя позиция — без границы.
+        const lo = rootEl.querySelector('#baseRevMin'), hi = rootEl.querySelector('#baseRevMax');
+        let pMin = Number(lo.value), pMax = Number(hi.value);
+        if (pMin > pMax) { if (id === 'baseRevMin') { pMin = pMax; lo.value = pMin; } else { pMax = pMin; hi.value = pMax; } }
+        const b = C.revBounds(app.data.base);
+        app.ui.baseRevMin = pMin <= 0 ? null : C.revSnap(C.revVal(pMin, b), false);
+        app.ui.baseRevMax = pMax >= 1000 ? null : C.revSnap(C.revVal(pMax, b), true);
+        if (C.isNum(app.ui.baseRevMin) && C.isNum(app.ui.baseRevMax) && app.ui.baseRevMax < app.ui.baseRevMin) app.ui.baseRevMax = app.ui.baseRevMin;
+      } else return;
       app.ui.baseLimit = BASE_STEP;
-      const body = rootEl.querySelector('#baseBody');
-      if (body) body.innerHTML = baseBodyHtml(app);
+      refreshBase(app);
     });
     // Город на графике «Аналитики»: перерисовывается только сам график —
     // список остаётся тем же элементом, и фокус с клавиатуры не теряется.
@@ -3375,11 +3445,12 @@
     });
 
     rootEl.addEventListener('change', ev => {
-      if (!app.data || !ev.target || ev.target.id !== 'baseSort') return;
-      app.ui.baseSort = ev.target.value;
+      if (!app.data || !ev.target) return;
+      if (ev.target.id === 'baseSort') app.ui.baseSort = ev.target.value;
+      else if (ev.target.id === 'baseCity') app.ui.baseCity = ev.target.value;
+      else return;
       app.ui.baseLimit = BASE_STEP;
-      const body = rootEl.querySelector('#baseBody');
-      if (body) body.innerHTML = baseBodyHtml(app);
+      refreshBase(app);
     });
   }
 
@@ -3403,6 +3474,7 @@
       ovUi: { preset, grouping: ['day', 'week', 'decade', 'month'].indexOf(prefs.grouping) >= 0 ? prefs.grouping : DEFAULT_GROUPING[preset],
               from: '', to: '', hidden: {} },
       ui: { riskLevel: 'высокий', riskAll: false, baseQuery: '', baseSort: 'revenue', baseLimit: BASE_STEP,
+            baseCity: '', baseRevMin: null, baseRevMax: null, baseSeg: 'all',
             retMode: 'any', retEntry: 'all', mixMonth: null, ltvMetric: 'profit', ltvDim: 'all',
             sumGrp: 'all', sumMonth: null, sumCac: '' }
     };
