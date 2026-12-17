@@ -704,7 +704,51 @@
       '<label class="sr-only" for="baseSearch">Поиск по имени и городу</label>' +
       '<input id="baseSearch" type="search" placeholder="Имя или город" value="' + C.esc(app.ui.baseQuery) + '">' +
       '<label class="sr-only" for="baseSort">Сортировка</label>' +
-      '<select id="baseSort">' + opts + '</select></div>';
+      '<select id="baseSort">' + opts + '</select>' +
+      '<button type="button" class="ghost small" data-action="client-export"' + (app.exporting ? ' disabled' : '') +
+      '>Выгрузить клиентов (Excel)</button>' +
+      '<span id="exportMsg" class="toolbar-label" role="status"></span></div>';
+  }
+
+  // Выгрузка клиентов (sql/35): по нажатию — client_export() из базы, файл
+  // собирает clients.js. Снимка у выгрузки нет: телефоны в общий снимок не
+  // кладём, а жмут кнопку редко; ответ ~3 с.
+  function localIso(d) {
+    const p = n => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  }
+  async function clientExport(app) {
+    if (app.exporting) return;
+    const g = app.gen;
+    const say = t => { const m = app.root.querySelector('#exportMsg'); if (m) m.textContent = t; };
+    const btn = () => app.root.querySelector('[data-action="client-export"]');
+    app.exporting = true;
+    if (btn()) btn().disabled = true;
+    say('Готовлю файл…');
+    try {
+      const r = await app.client.rpc('client_export');
+      if (g !== app.gen) return;
+      if (!r || r.error) throw (r && r.error) || new Error('пустой ответ');
+      const today = localIso(new Date());
+      const rows = C.exportRows(Array.isArray(r.data) ? r.data : [], today);
+      const doc = app.root.ownerDocument;
+      const url = root.URL.createObjectURL(new root.Blob([C.exportCsv(rows)], { type: 'text/csv;charset=utf-8' }));
+      const a = doc.createElement('a');
+      a.href = url;
+      a.download = 'Клиенты NIETTE ' + today + '.csv';
+      doc.body.appendChild(a);
+      a.click();
+      a.remove();
+      root.setTimeout(() => { try { root.URL.revokeObjectURL(url); } catch (e) { /* */ } }, 10000);
+      say('Готово: ' + C.int(rows.length) + ' клиентов, с телефоном ' + C.int(rows.filter(x => x.phone).length) + '.');
+    } catch (e) {
+      say(/client_export/.test(String((e && e.message) || '')) && /does not exist|could not find/i.test(String((e && e.message) || ''))
+        ? 'Выгрузки нет в базе — выполните sql/35_client_export.sql, затем sql/12_auth.sql.'
+        : humanError(e, 'Выгрузка'));
+    } finally {
+      app.exporting = false;
+      if (btn()) btn().disabled = false;
+    }
   }
 
   function baseBodyHtml(app) {
@@ -3193,6 +3237,7 @@
         if (panel && typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'nearest' });
         return;
       }
+      if (action === 'client-export') { clientExport(app); return; }
       if (action === 'risk-all') {
         app.ui.riskAll = true;
         const body = rootEl.querySelector('#riskBody');

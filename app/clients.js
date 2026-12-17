@@ -859,6 +859,71 @@
       '</div>';
   }
 
+  // ── Выгрузка клиентов (sql/35_client_export.sql) ──────────────────────────
+  // client_export() отдаёт клиентов с заказами: {name, city, phone (10 цифр
+  // или null), orders: [{d — день заказа, s — день выдачи, sum, items}]}.
+  // Здесь — строка файла: сколько принёс, дни с последнего заказа и между
+  // двумя последними покупками. Покупка — день, как в «Главном о клиентах»:
+  // два заказа в один день — одна покупка, промежуток между ними не ноль, а
+  // пусто. Дни считаются по дню ЗАКАЗА, today — 'YYYY-MM-DD' по часам
+  // телефона. Неизвестное — пусто, не ноль.
+  const DAY_MS = 86400000;
+  function dayNum(v) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(v || '');
+    return m ? Math.round(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / DAY_MS) : null;
+  }
+  // 8 (705) 943-05-21: с «+» Excel принял бы номер за формулу.
+  function phoneText(p) {
+    const d = String(p === null || p === undefined ? '' : p).replace(/\D/g, '');
+    return d.length === 10 ? '8 (' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6, 8) + '-' + d.slice(8) : '';
+  }
+  function exportRows(clients, today) {
+    const t = dayNum(today);
+    return (clients || []).map(c => {
+      const orders = (c.orders || []).slice().sort((a, b) =>
+        String(a.d || '').localeCompare(String(b.d || '')) || String(a.s || '').localeCompare(String(b.s || '')));
+      const days = Array.from(new Set(orders.map(o => dayNum(o.d)).filter(v => v !== null))).sort((a, b) => a - b);
+      const last = days.length ? days[days.length - 1] : null;
+      const prev = days.length > 1 ? days[days.length - 2] : null;
+      const known = orders.length > 0 && orders.every(o => isNum(o.sum));
+      return {
+        name: c.name || '', phone: phoneText(c.phone), city: c.city || '',
+        orders: orders.length,
+        total: known ? Math.round(orders.reduce((s, o) => s + Number(o.sum), 0)) : null,
+        first: orders.length ? orders[0].d : null,
+        last: orders.length ? orders[orders.length - 1].d : null,
+        sinceLast: last !== null && t !== null ? t - last : null,
+        gap: prev !== null ? last - prev : null,
+        history: orders.map(o => date(o.d) + ' · ' + money(o.sum) + ' · ' + (o.items || '—'))
+      };
+    });
+  }
+  const EXPORT_COLS = [
+    ['name', 'Имя'], ['phone', 'Телефон'], ['city', 'Город'], ['orders', 'Заказов'],
+    ['total', 'Принёс всего, ₸'], ['first', 'Первый заказ'], ['last', 'Последний заказ'],
+    ['sinceLast', 'Дней с последнего заказа'], ['gap', 'Дней между последней и предпоследней покупкой'],
+    ['history', 'История заказов (дата заказа · сумма · что взял)']
+  ];
+  // Ячейка CSV. Текст с = + - @ в начале Excel исполнил бы как формулу — имя
+  // покупателя вводил человек, поэтому перед ним апостроф.
+  function csvCell(v) {
+    let s = v === null || v === undefined ? '' : String(v);
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[";\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  // Excel с русской раскладкой: разделитель «;», BOM — иначе кириллица
+  // откроется кракозябрами; история — одна ячейка, заказ на строке.
+  function exportCsv(rows) {
+    const out = [EXPORT_COLS.map(c => csvCell(c[1])).join(';')];
+    (rows || []).forEach(r => out.push(EXPORT_COLS.map(c => {
+      const v = r[c[0]];
+      if (c[0] === 'history') return csvCell((v || []).join('\n'));
+      if (c[0] === 'first' || c[0] === 'last') return csvCell(v ? date(v) : '');
+      return csvCell(v);
+    }).join(';')));
+    return '\ufeff' + out.join('\r\n') + '\r\n';
+  }
+
   root.NietteClients = {
     esc, int, money, pct, times, days, date, monthName, isNum,
     computeKpis, renderKpis, renderCohorts, renderRepeat, riskRows, renderRisk,
@@ -866,6 +931,7 @@
     sectionError, empty, RET_MODES, RET_ENTRIES, RET_HEAT_MAX, retentionGrid, renderRetention,
     monthKey, fromMonth, monthMix, renderMonthMix,
     LTV_METRICS, LTV_DIMS, LTV_GROUPS, LTV_MIN_N, ltvCurves, renderLtvCurve,
-    SUM_GROUPS, SUM_H, SUM_MIN_N, summaryIndex, paybackOf, renderSummary, renderSummaryPayback
+    SUM_GROUPS, SUM_H, SUM_MIN_N, summaryIndex, paybackOf, renderSummary, renderSummaryPayback,
+    phoneText, exportRows, EXPORT_COLS, csvCell, exportCsv
   };
 })(typeof window !== 'undefined' ? window : globalThis);
